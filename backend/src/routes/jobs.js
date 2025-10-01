@@ -53,39 +53,122 @@ router.get('/suggestions/locations', async (req, res) => {
   }
 });
 
+// Helper function for fuzzy search with fallbacks
+async function fetchJobsWithFallback(title, location) {
+  const ADZUNA_APP_ID = process.env.ADZUNA_APP_ID;
+  const ADZUNA_APP_KEY = process.env.ADZUNA_APP_KEY;
+  const baseUrl = 'https://api.adzuna.com/v1/api/jobs/gb/search/1';
+  const params = {
+    app_id: ADZUNA_APP_ID,
+    app_key: ADZUNA_APP_KEY,
+    results_per_page: 50
+  };
+
+  // Try most specific search first
+  let url = baseUrl + '?' + new URLSearchParams(params);
+  if (title) url += '&what=' + encodeURIComponent(title);
+  if (location) url += '&where=' + encodeURIComponent(location);
+
+  let response = await fetch(url);
+  let data = await response.json();
+
+  if (data.results && data.results.length >= 10) {
+    return data.results;
+  }
+
+  // Fallback 1: just title if both were provided
+  if (title && location) {
+    url = baseUrl + '?' + new URLSearchParams({ ...params, what: encodeURIComponent(title) });
+    response = await fetch(url);
+    data = await response.json();
+    if (data.results && data.results.length >= 10) {
+      return data.results;
+    }
+  }
+
+  // Fallback 2: just location if both were provided
+  if (location && title) {
+    url = baseUrl + '?' + new URLSearchParams({ ...params, where: encodeURIComponent(location) });
+    response = await fetch(url);
+    data = await response.json();
+    if (data.results && data.results.length >= 10) {
+      return data.results;
+    }
+  }
+
+  // Fallback 3: broader search - remove last word from title if multiple words
+  if (title && title.split(' ').length > 1) {
+    const broadTitle = title.split(' ').slice(0, -1).join(' ');
+    url = baseUrl + '?' + new URLSearchParams({ ...params, what: encodeURIComponent(broadTitle) });
+    if (location) url += '&where=' + encodeURIComponent(location);
+    response = await fetch(url);
+    data = await response.json();
+    if (data.results && data.results.length >= 5) {
+      return data.results;
+    }
+  }
+
+  // Final fallback: no filters
+  url = baseUrl + '?' + new URLSearchParams(params);
+  response = await fetch(url);
+  data = await response.json();
+  return data.results || [];
+}
+
 // GET /jobs/search - search jobs
-router.get('/search', (req, res) => {
+router.get('/search', async (req, res) => {
   try {
     const { title, location } = req.query;
-    let query = 'SELECT * FROM job WHERE 1=1';
-    const params = [];
 
-    if (title) {
-      query += ' AND title LIKE ?';
-      params.push(`%${title}%`);
-    }
+    const results = await fetchJobsWithFallback(title, location);
 
-    if (location) {
-      query += ' AND location LIKE ?';
-      params.push(`%${location}%`);
-    }
+    // Transform Adzuna results to match frontend expectations
+    const jobs = results.map(job => ({
+      id: job.id,
+      title: job.title,
+      company: job.company.display_name,
+      location: job.location.display_name,
+      salary: job.salary_min && job.salary_max ? `£${job.salary_min} - £${job.salary_max}` : (job.salary_min ? `£${job.salary_min}+` : undefined),
+      description: job.description
+    }));
 
-    const stmt = db.prepare(query);
-    const jobs = stmt.all(...params);
     res.json(jobs);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Error fetching jobs:', error);
+    res.status(500).json({ error: 'Failed to fetch jobs' });
   }
 });
 
 // GET /jobs - list all jobs
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
-    const stmt = db.prepare('SELECT * FROM job');
-    const jobs = stmt.all();
+    const ADZUNA_APP_ID = process.env.ADZUNA_APP_ID;
+    const ADZUNA_APP_KEY = process.env.ADZUNA_APP_KEY;
+    const ADZUNA_BASE_URL = 'https://api.adzuna.com/v1/api/jobs/gb';
+    const url = `${ADZUNA_BASE_URL}/search/1?app_id=${ADZUNA_APP_ID}&app_key=${ADZUNA_APP_KEY}&results_per_page=20`;
+
+    const response = await fetch(url);
+
+    if (!response.ok) {
+      return res.status(500).json({ error: 'Failed to fetch from Adzuna API' });
+    }
+
+    const data = await response.json();
+
+    // Transform Adzuna results to match frontend expectations
+    const jobs = data.results.map(job => ({
+      id: job.id,
+      title: job.title,
+      company: job.company.display_name,
+      location: job.location.display_name,
+      salary: job.salary_min && job.salary_max ? `£${job.salary_min} - £${job.salary_max}` : (job.salary_min ? `£${job.salary_min}+` : undefined),
+      description: job.description
+    }));
+
     res.json(jobs);
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    console.error('Error fetching jobs:', error);
+    res.status(500).json({ error: 'Failed to fetch jobs' });
   }
 });
 
